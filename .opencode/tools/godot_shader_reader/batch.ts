@@ -1,7 +1,6 @@
 import { readFile } from "node:fs/promises"
 import path from "node:path"
-import { readGodotShaderFile } from "./file-reader.ts"
-import { patchGodotShaderFile, type ShaderFileWriteOptions } from "./file-writer.ts"
+import { locateForWrite, patchGodotShaderFile, type ShaderFileWriteOptions } from "./file-writer.ts"
 import { parsePatchOps, type ShaderPatchOp } from "./patch.ts"
 import { GodotReaderError, toPublicError, type PublicError } from "./errors.ts"
 
@@ -41,8 +40,9 @@ export async function applyShaderPlan(planPath: string, options: ShaderFileWrite
         ...(entry.project_root === undefined ? {} : { projectRoot: path.resolve(base, entry.project_root) }),
         ...(entry.shader_path === undefined ? {} : { shaderPath: path.resolve(base, entry.shader_path) }),
       }
-      const read = await readGodotShaderFile(item.path, item.options)
-      item.target = entry.ops.some(op => "setParam" in op) ? read.path : read.shader.path
+      const materialEdit = entry.ops.some(op => !("find" in op || "delete_lines" in op))
+      const read = await locateForWrite(item.path, item.options, materialEdit)
+      item.target = materialEdit ? read.path : read.shader.path
       item.resourceHash = read.resource_hash
       item.hash = read.shader.hash
     } catch (error) { item.error = toPublicError(error) }

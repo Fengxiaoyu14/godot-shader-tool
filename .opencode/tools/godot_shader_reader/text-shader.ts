@@ -132,7 +132,8 @@ function skipSequence(tokens: Tokens, end: string, dictionary: boolean, depth: n
   tokens.expect(end)
 }
 
-function readTag(tokens: Tokens): { name: string; attributes: Map<string, Token> } {
+function readTag(tokens: Tokens) {
+  const tagStart = tokens.peek().offset
   tokens.expect("[")
   const name = tokens.next()
   if (name.kind !== "word") tokens.fail("Expected a resource section name", name)
@@ -146,17 +147,18 @@ function readTag(tokens: Tokens): { name: string; attributes: Map<string, Token>
     attributes.set(key.value, value)
   }
   tokens.expect("]")
-  return { name: name.value, attributes }
+  return { name: name.value, attributes, tagStart, tagEnd: tokens.consumedEnd }
 }
 
 export function readTextShader(text: string): string {
   return inspectTextShader(text).code
 }
 
-export interface TextProperty extends Token { start: number; end: number; raw: string }
-export interface TextSection { name: string; attributes: Map<string, Token>; properties: Map<string, TextProperty> }
+export interface TextProperty extends Token { keyStart: number; start: number; end: number; raw: string }
+export interface TextSection { tagStart: number; tagEnd: number; name: string; attributes: Map<string, Token>; properties: Map<string, TextProperty> }
 
 export interface TextResourceInspection {
+  header?: ReturnType<typeof readTag>
   sections: TextSection[]
   type: "Shader" | "ShaderMaterial"
   formatVersion: number
@@ -166,7 +168,7 @@ export interface TextResourceInspection {
   externalPath?: string
 }
 
-export function inspectTextResource(text: string): TextResourceInspection {
+export function inspectTextResource(text: string, storedOnly = false): TextResourceInspection {
   const tokens = new Tokens(text)
   const header = readTag(tokens)
   if (header.name !== "gd_resource") tokens.fail("Expected a gd_resource header")
@@ -203,14 +205,15 @@ export function inspectTextResource(text: string): TextResourceInspection {
       const id = tokens.next()
       if (!["word", "string"].includes(id.kind)) tokens.fail("Invalid resource reference", id)
       tokens.expect(")")
-      current!.properties.set(property.value, { ...id, kind: "word", value: value.value + ":" + id.value, start: value.offset, end: tokens.consumedEnd, raw: text.slice(value.offset, tokens.consumedEnd) })
+      current!.properties.set(property.value, { keyStart: property.offset, ...id, kind: "word", value: value.value + ":" + id.value, start: value.offset, end: tokens.consumedEnd, raw: text.slice(value.offset, tokens.consumedEnd) })
     } else {
       skipValue(tokens)
-      current!.properties.set(property.value, { ...value, start: value.offset, end: tokens.consumedEnd, raw: text.slice(value.offset, tokens.consumedEnd) })
+      current!.properties.set(property.value, { keyStart: property.offset, ...value, start: value.offset, end: tokens.consumedEnd, raw: text.slice(value.offset, tokens.consumedEnd) })
     }
   }
   const root = sections.find(s => s.name === "resource")
   if (!root) throw new GodotReaderError("SHADER_CODE_NOT_FOUND", "Missing root resource section")
+  if (storedOnly && type.value === "ShaderMaterial") return { header, sections, type: "ShaderMaterial", formatVersion: Number(format.value) }
   let shader = root
   if (type.value === "ShaderMaterial") {
     const reference = root!.properties.get("shader")?.value
@@ -224,13 +227,13 @@ export function inspectTextResource(text: string): TextResourceInspection {
     if (kind === "ExtResource") {
       const path = shader!.attributes.get("path")
       if (path?.kind !== "string") tokens.fail("External Shader requires a path")
-      return { sections, type: "ShaderMaterial", formatVersion: Number(format.value), externalPath: path!.value }
+      return { header, sections, type: "ShaderMaterial", formatVersion: Number(format.value), externalPath: path!.value }
     }
   }
   const code = shader!.properties.get("code")
   if (code && code.kind !== "string") throw new GodotReaderError("SHADER_CODE_NOT_STRING", "Shader.code must be a String", { line: code.line })
   if (!code?.value.length) throw new GodotReaderError("SHADER_CODE_NOT_FOUND", "Shader has no non-empty code property")
-  return { sections, type: type.value as "Shader" | "ShaderMaterial", formatVersion: Number(format.value), code: code.value, start: code.offset, end: code.end! }
+  return { header, sections, type: type.value as "Shader" | "ShaderMaterial", formatVersion: Number(format.value), code: code.value, start: code.offset, end: code.end! }
 }
 
 export function inspectTextShader(text: string): { code: string; start: number; end: number } {

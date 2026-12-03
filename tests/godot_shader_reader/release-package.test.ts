@@ -56,7 +56,7 @@ test("host release package passes validate/write/read smoke", {
     path.join(pluginDirectory, "index.js"),
     "const stringSchema = () => ({ optional() { return this }, describe() { return this }, int() { return this }, positive() { return this }, nonnegative() { return this }, strict() { return this } })\n" +
       "export const tool = (definition) => definition\n" +
-      "tool.schema = Object.fromEntries(['string', 'number', 'boolean', 'array', 'union', 'object', 'tuple', 'literal', 'unknown'].map(k => [k, stringSchema]))\n",
+      "tool.schema = Object.fromEntries(['string', 'number', 'boolean', 'array', 'union', 'object', 'tuple', 'enum', 'null', 'literal', 'unknown'].map(k => [k, stringSchema]))\n",
   )
 
   const validateTool = (await import(pathToFileURL(

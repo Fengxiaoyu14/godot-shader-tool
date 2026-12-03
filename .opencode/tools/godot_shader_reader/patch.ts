@@ -1,4 +1,5 @@
 import { GodotReaderError } from "./errors.ts"
+import { parseMaterialOp, type MaterialOp } from "./material-ops.ts"
 import { sourceLines } from "./source-info.ts"
 
 export interface ParamPatchOp {
@@ -7,7 +8,7 @@ export interface ParamPatchOp {
 }
 
 export type ShaderPatchOp =
-  | ParamPatchOp
+  | MaterialOp
   | { find: string; replace: string; expect: number }
   | { delete_lines: [number, number]; expect: number; expected_text: string }
 
@@ -17,6 +18,8 @@ export function parsePatchOps(value: unknown): ShaderPatchOp[] {
   return value.map((op, index) => {
     const invalid = () => new GodotReaderError("INVALID_PATCH", "Each op needs literal find/replace/expect, delete_lines/expected_text/expect, or setParam/expect", { details: { op_index: index } })
     if (!op || typeof op !== "object" || !Number.isSafeInteger(op.expect) || op.expect < 1) throw invalid()
+    const material = parseMaterialOp(op)
+    if (material) return material
     if (op.setParam && typeof op.setParam === "object" && !Array.isArray(op.setParam) && Object.keys(op).every(k => ["setParam", "expect"].includes(k))) {
       const p = op.setParam
       if (typeof p.name !== "string" || !/^[A-Za-z_]\w*$/.test(p.name) || !("value" in p) ||
@@ -41,7 +44,7 @@ export function parsePatchOps(value: unknown): ShaderPatchOp[] {
 export function applyShaderPatch(code: string, operations: unknown): string {
   const ops = parsePatchOps(operations)
   for (const [index, op] of ops.entries()) {
-    if ("setParam" in op) throw new GodotReaderError("INVALID_PATCH", "setParam requires the material file writer")
+    if (!("find" in op || "delete_lines" in op)) throw new GodotReaderError("INVALID_PATCH", "setParam requires the material file writer")
     if ("find" in op) {
       const chunks = code.split(op.find)
       const count = chunks.length - 1

@@ -1,15 +1,16 @@
+import type { MaterialOp } from "./material-ops.ts"
 import { randomUUID } from "node:crypto"
 import { open, readFile, realpath, rename, unlink } from "node:fs/promises"
 import path from "node:path"
 
 import type { ZstdDecoder } from "./rscc.ts"
 import type { ZstdEncoder } from "./rscc-writer.ts"
-import { readGodotShaderFile } from "./file-reader.ts"
+import { readGodotShaderFile, readStoredMaterial } from "./file-reader.ts"
 import { prepareMaterialWrite, resourceHash } from "./material-params.ts"
 import { prepareShaderWrite } from "./shader-rewrite.ts"
 import { GodotReaderError } from "./errors.ts"
 import { shaderHash, unifiedDiff } from "./source-info.ts"
-import { applyShaderPatch, parsePatchOps, type ShaderPatchOp, type ParamPatchOp } from "./patch.ts"
+import { applyShaderPatch, parsePatchOps, type ShaderPatchOp } from "./patch.ts"
 import {
   createShaderValidator,
   resourceValidatorOptions,
@@ -18,11 +19,11 @@ import {
 } from "./validator.ts"
 
 export interface ShaderWriteValidation {
-  pre_write_shader: true
+  pre_write_shader: boolean
   resource_read_back: true
   shader_code_match: true
   semantic_diff: true
-  post_write_shader: true
+  post_write_shader: boolean
 }
 
 export interface ShaderFileWriteResult {
@@ -31,7 +32,7 @@ export interface ShaderFileWriteResult {
   after_resource_hash?: string
   resource_type: string
   written_path: string
-  source: "embedded" | "external" | "standalone"
+  source: "embedded" | "external" | "standalone" | "unassigned"
   shared_shader?: true
   resource_path?: string
   validation: ShaderWriteValidation
@@ -76,20 +77,32 @@ export async function patchGodotShaderFile(
   options: ShaderFileWriteOptions = {},
 ): Promise<ShaderFileWriteResult> {
   const parsed = parsePatchOps(ops)
-  const params = parsed.filter((op): op is ParamPatchOp => "setParam" in op)
-  const codeOps = parsed.filter(op => !("setParam" in op))
+  const params = parsed.filter((op): op is MaterialOp => !("find" in op || "delete_lines" in op))
+  const codeOps = parsed.filter(op => "find" in op || "delete_lines" in op)
   return writeShaderFile(targetPath, original => codeOps.length ? applyShaderPatch(original, codeOps) : original, options, params)
+}
+
+// A ShaderMaterial can legally have an empty Shader slot.
+export async function locateForWrite(file: string, options: ShaderFileWriteOptions, materialEdit: boolean) {
+  try { return await readGodotShaderFile(file, options) }
+  catch (error) {
+    if (!materialEdit || !(error instanceof GodotReaderError) || error.code !== "SHADER_NOT_FOUND") throw error
+    const stored = await readStoredMaterial(file, options.zstdDecoder)
+    const slot = stored.params.materials.at(-1)?.material_properties.find(p => p.name === "shader")
+    if (slot && slot.type !== "nil" && (slot.value as any)?.kind !== "empty") throw error
+    return { ...stored, shader: { source: "unassigned" as const, path: file, code: "", hash: shaderHash(""), resource_path: undefined } }
+  }
 }
 
 async function writeShaderFile(
   targetPath: string,
   replacement: string | ((original: string) => string),
   options: ShaderFileWriteOptions,
-  paramOps: ParamPatchOp[] = [],
+  paramOps: MaterialOp[] = [],
 ): Promise<ShaderFileWriteResult> {
   const inputPath = await realpath(targetPath)
   const inputBytes = await readFile(inputPath)
-  const located = await readGodotShaderFile(inputPath, options)
+  const located = await locateForWrite(inputPath, options, paramOps.length > 0)
   const profile = resourceValidatorOptions(located.resource, options)
   const shaderValidator = options.shaderValidator ?? createShaderValidator(profile)
   if (options.expectedResourceHash !== undefined && options.expectedResourceHash !== resourceHash(inputBytes)) {
@@ -115,14 +128,17 @@ async function writeShaderFile(
   if (!bytesEqual(inputBytes, await readFile(inputPath))) {
     throw new GodotReaderError("UNEXPECTED_RESOURCE_CHANGE", "Input changed during Shader resolution")
   }
-  await requireValidShader(shaderCode, shaderValidator, "pre_write")
+  if (codeChanges && located.shader.source === "unassigned") throw new GodotReaderError("INVALID_PATCH", "Cannot patch source without a bound Shader")
+  if (located.shader.source !== "unassigned") await requireValidShader(shaderCode, shaderValidator, "pre_write")
   const rewritten = hasParams
     ? prepareMaterialWrite(originalBytes, located.shader.code, shaderCode, paramOps, options)
     : prepareShaderWrite(originalBytes, targetPath, shaderCode, options)
   if (rewritten.beforeCode !== located.shader.code) {
     throw new GodotReaderError("UNEXPECTED_RESOURCE_CHANGE", "Shader source changed during resolution")
   }
-  const expectedDiff = unifiedDiff(rewritten.beforeCode, shaderCode, targetPath)
+  const mayRebindShader = paramOps.some(op => ("setResourceRef" in op && op.setResourceRef.slot === "property" && op.setResourceRef.name === "shader") ||
+    ("replaceDependency" in op && op.replaceDependency.from === located.shader.resource_path))
+  if (mayRebindShader && (codeChanges || options.shaderPath)) throw new GodotReaderError("INVALID_PATCH", "Shader rebinding requires the stored reference and a separate source edit")
 
   const tempPath = siblingPath(targetPath, "opencode-tmp")
   let tempExists = false
@@ -150,9 +166,12 @@ async function writeShaderFile(
       if (cause instanceof GodotReaderError && ["SHADER_VERIFY_FAILED", "UNEXPECTED_RESOURCE_CHANGE"].includes(cause.code)) throw cause
       throw new GodotReaderError("READ_BACK_FAILED", "Sibling temporary file could not be verified", { cause })
     }
-    await requireValidShader(verifiedCode, shaderValidator, "post_write")
+    const rebound = mayRebindShader ? await locateForWrite(tempPath, options, true) : undefined
+    if (rebound) verifiedCode = rebound.shader.code
+    if (verifiedCode) await requireValidShader(verifiedCode, shaderValidator, "post_write")
 
-    const currentLocation = await readGodotShaderFile(inputPath, options)
+    if (rebound?.shader.source === "external" && (await readGodotShaderFile(tempPath, options)).shader.hash !== rebound.shader.hash) throw new GodotReaderError("UNEXPECTED_RESOURCE_CHANGE", "New Shader changed during validation")
+    const currentLocation = await locateForWrite(inputPath, options, hasParams)
     if (currentLocation.shader.hash !== located.shader.hash || (hasParams ? inputPath : currentLocation.shader.path) !== targetPath || !bytesEqual(inputBytes, await readFile(inputPath))) {
       throw new GodotReaderError("UNEXPECTED_RESOURCE_CHANGE", "Input or Shader reference changed while preparing the write")
     }
@@ -173,18 +192,18 @@ async function writeShaderFile(
         before_resource_hash: resourceHash(originalBytes), after_resource_hash: resourceHash(rewritten.bytes) } : {}),
       resource_type: rewritten.resourceType,
       written_path: targetPath,
-      source: located.shader.source,
+      source: rebound?.shader.source ?? located.shader.source,
       ...(!hasParams && located.shader.source === "external" ? { shared_shader: true as const, resource_path: located.shader.resource_path } : {}),
       validation: {
-        pre_write_shader: true,
+        pre_write_shader: !!shaderCode,
         resource_read_back: true,
         shader_code_match: true,
         semantic_diff: true,
-        post_write_shader: true,
+        post_write_shader: !!verifiedCode,
       },
       before: { shader_length: rewritten.beforeCode.length, shader_hash: shaderHash(rewritten.beforeCode) },
       after: { shader_length: verifiedCode.length, shader_hash: shaderHash(verifiedCode) },
-      expected_diff: expectedDiff,
+      expected_diff: unifiedDiff(rewritten.beforeCode, verifiedCode, targetPath),
       dry_run: options.dryRun ?? false,
     }
   } finally {

@@ -691,3 +691,45 @@ Optional `before_project_root`, `after_project_root`, `before_shader_path`, and
 `after_shader_path` resolve external Shaders independently. All diff operations
 are read-only. This comparison covers stored overrides, rather than evaluating
 Shader default expressions or loading texture pixels.
+
+### Inspect and patch a complete ShaderMaterial
+
+Use `godot-shader-read({ path, view: "material" })` for a detached material.
+It reads stored uniforms, ordinary `material_properties`, and references without
+opening dependencies. Use the default shader view to also resolve external
+source and index its declarations. An omitted property differs from an explicit
+null. Internal resource indices select an owner or a subresource in this file.
+
+The following is one `godot-shader-write-patch` request. Here `ColFar` has no
+saved override, `Col` already exists, and only `TexNear` changes texture.
+
+```json
+{
+  "path": "materials/parking.material",
+  "dry_run": true,
+  "ops": [
+    {"setParam": {"name": "Col", "value": [0.3, 0.4, 0.5, 1]}, "expect": 1},
+    {"createParam": {"name": "ColFar", "type": "color", "value": [0.1, 0.2, 0.3, 1]}, "expect": 1},
+    {"setResourceRef": {"slot": "uniform", "name": "TexNear", "target": {"type": "Texture", "path": "res://textures/night.png"}}, "expect": 1},
+    {"setProperty": {"name": "render_priority", "value": 2}, "expect": 1}
+  ]
+}
+```
+
+- `removeParam: {name: "ColFar"}` deletes a stored override. The Shader default can then take effect.
+- `setProperty` accepts `resource_name`, `resource_local_to_scene`, and `render_priority`.
+- `setResourceRef` accepts `slot: "property"` for `shader` or `next_pass`.
+  A target can be an external path and its resource type, an existing subresource
+  selected by `internal_resource_index`, or null. Supply the resource type used
+  in the project (e.g. Texture2D for a Godot 4 texture). The tool does not import
+  texture assets. Rebinding the root Shader resolves and compiles its new source.
+- `replaceDependency: {from: "res://old.png", to: "res://new.png"}` migrates every matching external table entry and legacy inline reference in the file.
+  Its `expect` counts table entries plus inline references. The result includes affected bindings.
+  A changed path drops the old UID. A single-slot edit reuses or appends a table entry.
+- Each property operation accepts an optional owner `internal_resource_index`.
+  Without it, `expect` must match the number of selected material properties or
+  eligible materials. Copy `resource_hash` from read into `expected_resource_hash` to guard edits.
+- `godot-shader-diff` reports `property_diff` and `dependency_diff` in addition to
+  parameter and source changes. Set `material_only: true` for stored values and
+  references with missing external assets. As before, unused dependencies alone
+  do not affect semantic `equal`.

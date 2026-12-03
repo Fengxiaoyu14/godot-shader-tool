@@ -39,6 +39,18 @@ export interface ShaderFileReadResult {
   }
 }
 
+/** Read the stored material without opening any dependency. */
+export async function readStoredMaterial(inputPath: string, decoder?: ZstdDecoder) {
+  const input = await readRegularFile(path.resolve(inputPath), false)
+  const model = isBinary(input.bytes) ? parseResource(input.bytes, decoder).resource : undefined
+  const text = model ? "" : decodeShaderUtf8(input.bytes)
+  const inspection = model ? undefined : inspectTextResource(text, true)
+  if ((model?.type ?? inspection?.type) !== "ShaderMaterial") throw new GodotReaderError("NOT_SHADER_MATERIAL", "Material view requires a ShaderMaterial")
+  return { path: input.path, resource_hash: resourceHash(input.bytes),
+    resource: model ? describeBinaryResource(model) : { type: "ShaderMaterial" as const, format_version: inspection!.formatVersion },
+    params: model ? materialParams(model) : textMaterialParams(text, inspection!) }
+}
+
 /** File-aware reader. The byte-only codec remains deterministic and performs no IO. */
 export async function readGodotShaderFile(
   inputPath: string,

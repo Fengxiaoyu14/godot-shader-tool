@@ -1,13 +1,13 @@
 import { isDeepStrictEqual } from "node:util"
 import { decodeShaderUtf8, inspectTextResource, type TextResourceInspection } from "./text-shader.ts"
 import { parseTextVariant, encodeTextVariant, type TextVariantContext } from "./text-variant.ts"
-import { materialParams, checkedValue } from "./material-params.ts"
+import { materialParams } from "./material-params.ts"
 import { GodotReaderError } from "./errors.ts"
 import type { BinaryResourceModel } from "./resource.ts"
-import type { ParamPatchOp } from "./patch.ts"
+import { applyMaterialOps, type MaterialOp } from "./material-ops.ts"
 import type { PreparedShaderWrite } from "./shader-rewrite.ts"
 
-function textModel(text: string, inspection: TextResourceInspection) {
+function textModel(inspection: TextResourceInspection) {
   const major = inspection.formatVersion >= 3 ? 4 : 3
   const internals = inspection.sections.filter(s => s.name !== "ext_resource")
   const externals = inspection.sections.filter(s => s.name === "ext_resource")
@@ -15,7 +15,7 @@ function textModel(text: string, inspection: TextResourceInspection) {
     const ids = entries.map(s => s.attributes.get("id")?.value)
     if (ids.some(id => !id) || new Set(ids).size !== ids.length) throw new GodotReaderError("INVALID_TEXT_RESOURCE", "Resource IDs must be present and unique within each table")
   }
-  const externalResources = externals.map(s => ({ type: s.attributes.get("type")?.value ?? "", path: s.attributes.get("path")?.value ?? "" }))
+  const externalResources = externals.map(s => ({ ...(s.attributes.has("uid") ? { uid: s.attributes.get("uid")!.value } : {}), type: s.attributes.get("type")?.value ?? "", path: s.attributes.get("path")?.value ?? "" }))
   const context: TextVariantContext = {
     externalResources,
     externalIds: new Map(externals.map((s, i) => [s.attributes.get("id")?.value ?? "", i])),
@@ -32,36 +32,75 @@ function textModel(text: string, inspection: TextResourceInspection) {
   model.parsedInternalResources = internals.map((s, i) => {
     const type = s.name === "resource" ? inspection.type : s.attributes.get("type")?.value ?? ""
     return { index: i, path: model.internalResources[i]!.path, offset: 0, type,
-      properties: [...s.properties].filter(([name]) => name === "shader" || name === "code" || name.startsWith(major === 4 ? "shader_parameter/" : "shader_param/"))
+      properties: [...s.properties]
         .map(([name, p]) => ({ name, offset: p.start, value: parseTextVariant(p.raw, context) })) }
   })
   return { model, internals, major }
 }
 
 export function textMaterialParams(text: string, inspection: TextResourceInspection, rootCode?: string) {
-  return materialParams(textModel(text, inspection).model, rootCode)
+  return materialParams(textModel(inspection).model, rootCode)
 }
 
 /** Change only asserted value spans; all comments and unrelated text stay exact. */
-export function prepareTextMaterialWrite(original: Uint8Array, beforeCode: string, code: string, ops: ParamPatchOp[]): PreparedShaderWrite & { paramChanges: unknown[] } {
+export function prepareTextMaterialWrite(original: Uint8Array, beforeCode: string, code: string, ops: MaterialOp[]): PreparedShaderWrite & { paramChanges: unknown[] } {
   const text = decodeShaderUtf8(original, true)
-  const inspected = inspectTextResource(text)
+  const inspected = inspectTextResource(text, beforeCode === "")
   if (inspected.type !== "ShaderMaterial") throw new GodotReaderError("NOT_SHADER_MATERIAL", "setParam requires a ShaderMaterial")
-  const { model, internals, major } = textModel(text, inspected)
+  const { model, internals, major } = textModel(inspected)
   const edits = new Map<number, { start: number; end: number; text: string }>()
-  const changes: unknown[] = []
-  for (const [opIndex, op] of ops.entries()) {
-    const matches = model.parsedInternalResources.filter(r => r.type === "ShaderMaterial" && (op.setParam.internal_resource_index === undefined || r.index === op.setParam.internal_resource_index))
-      .flatMap(r => r.properties.filter(p => p.name === `${major === 4 ? "shader_parameter" : "shader_param"}/${op.setParam.name}`).map(p => ({ r, p })))
-    if (matches.length !== op.expect) throw new GodotReaderError("PATCH_EXPECT_MISMATCH", "Parameter count assertion failed", { details: { op_index: opIndex, expected: op.expect, actual: matches.length } })
-    for (const { r, p } of matches) {
-      if (op.setParam.type !== undefined && op.setParam.type !== p.value.type) throw new GodotReaderError("INVALID_PATCH", "setParam.type must match the existing Variant type")
-      if ("expected_value" in op.setParam && !isDeepStrictEqual(op.setParam.expected_value, p.value.value)) throw new GodotReaderError("PATCH_EXPECT_MISMATCH", "Parameter old-value assertion failed")
-      const old = structuredClone(p.value)
-      p.value = { ...p.value, value: checkedValue(p.value.type, op.setParam.value, true) }
-      const span = internals[r.index]!.properties.get(p.name)!
-      edits.set(span.start, { start: span.start, end: span.end, text: encodeTextVariant(p.value, major) })
-      changes.push({ internal_resource_index: r.index, name: op.setParam.name, before: old, after: structuredClone(p.value) })
+  // Keep dependency objects shared with the snapshot. A table-only path edit
+  // must not rewrite Variants (possibly nested) that already refer to its ID.
+  const previousProperties = model.parsedInternalResources.map(r => r.properties.map(p => ({ ...p })))
+  const previousPaths = model.externalResources.map(e => e.path)
+  const changes = applyMaterialOps(model, ops, true)
+  const nl = text.includes("\r\n") ? "\r\n" : "\n"
+  const externals = inspected.sections.filter(s => s.name === "ext_resource")
+  const ids = externals.map(s => s.attributes.get("id")!.value)
+  const encodeId = (id: string) => major === 4 ? JSON.stringify(id) : id
+  const insert = (at: number, data: string) => {
+    const previous = edits.get(at)
+    edits.set(at, { start: at, end: at, text: (previous?.text ?? "") + data })
+  }
+  let candidate = 1
+  for (const [i, e] of model.externalResources.entries()) {
+    const section = externals[i]
+    if (!section) {
+      while (ids.includes(String(candidate))) candidate++
+      const id = String(candidate++)
+      ids.push(id)
+      insert(internals[0]!.tagStart, `[ext_resource type=${JSON.stringify(e.type)} path=${JSON.stringify(e.path)} id=${encodeId(id)}]${nl}`)
+    } else if (e.path !== previousPaths[i]) {
+      const token = section.attributes.get("path")!
+      edits.set(token.offset, {start: token.offset, end: token.end!, text: JSON.stringify(e.path)})
+      const uid = section.attributes.get("uid")
+      if (uid && !e.uid) {
+        const start = text.slice(section.tagStart, uid.offset).search(/\s+uid\s*=\s*$/) + section.tagStart
+        if (start < section.tagStart) throw new GodotReaderError("INVALID_TEXT_RESOURCE", "Cannot locate UID attribute")
+        edits.set(start, {start, end: uid.end!, text: ""})
+      }
+    }
+  }
+  const steps = inspected.header?.attributes.get("load_steps")
+  if (steps && ids.length !== externals.length) edits.set(steps.offset, {start: steps.offset, end: steps.offset + steps.value.length, text: String(internals.length + ids.length)})
+  for (const r of model.parsedInternalResources.filter(r => r.type === "ShaderMaterial")) {
+    const section = internals[r.index]!
+    const previous = previousProperties[r.index]!
+    for (const old of previous.filter(p => !r.properties.some(v => v.name === p.name))) {
+      const span = section.properties.get(old.name)!
+      edits.set(span.keyStart, {start: span.keyStart, end: span.end, text: ""})
+    }
+    for (const p of r.properties) {
+      const old = previous.find(v => v.name === p.name)
+      if (old && isDeepStrictEqual(old.value, p.value)) continue
+      const ref = p.value.value as any
+      let literal: string
+      if (p.value.type === "object" && ref.kind === "external_resource_index") literal = "ExtResource(" + encodeId(ids[ref.index]!) + ")"
+      else if (p.value.type === "object" && ref.kind === "internal_resource") literal = "SubResource(" + encodeId(major === 4 ? internals[ref.index]!.attributes.get("id")!.value : String(ref.index)) + ")"
+      else literal = encodeTextVariant(p.value, major)
+      const span = section.properties.get(p.name)
+      if (span) edits.set(span.start, {start: span.start, end: span.end, text: literal})
+      else insert(section.tagEnd, nl + p.name + " = " + literal)
     }
   }
   if (code !== beforeCode) {
@@ -73,12 +112,13 @@ export function prepareTextMaterialWrite(original: Uint8Array, beforeCode: strin
   const bytes = new TextEncoder().encode(output)
   const verify = (actual: Uint8Array) => {
     if (actual.length !== bytes.length || actual.some((byte, i) => byte !== bytes[i])) throw new GodotReaderError("UNEXPECTED_RESOURCE_CHANGE", "Text outside the requested code and parameter values changed")
-    const written = inspectTextResource(decodeShaderUtf8(actual, true))
-    if (!written.externalPath && written.code !== code) throw new GodotReaderError("SHADER_VERIFY_FAILED", "Read-back Shader.code does not match")
+    const written = inspectTextResource(decodeShaderUtf8(actual, true), true)
+    if (code !== beforeCode && inspectTextResource(output).code !== code) throw new GodotReaderError("SHADER_VERIFY_FAILED", "Read-back Shader.code does not match")
     // Parsing the actual value text also proves the requested Variant types survived.
-    const after = textModel(output, written).model
+    const after = textModel(written).model
     for (const r of model.parsedInternalResources.filter(r => r.type === "ShaderMaterial")) {
-      for (const p of r.properties.filter(p => p.name.startsWith(major === 4 ? "shader_parameter/" : "shader_param/"))) {
+      if (r.properties.length !== after.parsedInternalResources[r.index]!.properties.length || !isDeepStrictEqual(model.externalResources, after.externalResources)) throw new GodotReaderError("UNEXPECTED_RESOURCE_CHANGE", "Resource dependencies or properties changed during serialization")
+      for (const p of r.properties) {
         const other = after.parsedInternalResources[r.index]!.properties.find(v => v.name === p.name)
         if (!other || !isDeepStrictEqual(p.value, other.value)) throw new GodotReaderError("UNEXPECTED_RESOURCE_CHANGE", "Parameter value or Variant type changed during text serialization")
       }

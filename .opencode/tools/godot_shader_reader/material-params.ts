@@ -7,7 +7,7 @@ import type { BinaryResourceModel } from "./resource.ts"
 import { GodotReaderError } from "./errors.ts"
 import type { ShaderFileWriteOptions } from "./file-writer.ts"
 import type { PreparedShaderWrite } from "./shader-rewrite.ts"
-import type { ParamPatchOp } from "./patch.ts"
+import { applyMaterialOps, type MaterialOp } from "./material-ops.ts"
 
 export const resourceHash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex")
 
@@ -28,43 +28,41 @@ export function materialParams(model: BinaryResourceModel, rootCode?: string) {
       ? (model.versionMajor === 4 && (model.reservedFields[0]! & 1) ? model.parsedInternalResources[reference.index] : model.parsedInternalResources.find(s => s.path === `local://${reference.index}` && s.type === "Shader")) : undefined
     const code = shader?.properties.find(p => p.name === "code")?.value.value
     const resolvedCode = typeof code === "string" ? code : r.index === model.parsedInternalResources.length - 1 ? rootCode : undefined
-    const properties = r.properties.filter(p => p.name.startsWith(model.versionMajor === 4 ? "shader_parameter/" : "shader_param/")).map(p => {
+    const prefix = model.versionMajor === 4 ? "shader_parameter/" : "shader_param/"
+    const internalTarget = (index: number) => model.versionMajor === 4 && (model.reservedFields[0]! & 1)
+      ? model.parsedInternalResources[index] : model.parsedInternalResources.find(dep => dep.path === `local://${index}`)
+    const properties = r.properties.filter(p => p.name.startsWith(prefix)).map(p => {
       const v = p.value.value as any
       const ext = p.value.type === "object" && v?.kind === "external_resource_index" ? model.externalResources[v.index] : undefined
       const inline = p.value.type === "object" && v?.kind === "external_resource" ? v : undefined
-      return { name: p.name.slice(model.versionMajor === 4 ? 17 : 13), property: p.name, ...p.value,
+      const internal = v?.kind === "internal_resource" ? internalTarget(v.index) : undefined
+      return { name: p.name.slice(prefix.length), ...(internal ? { internal_resource: { type: internal.type, path: internal.path } } : {}), property: p.name, ...p.value,
         ...(ext ? { external_resource: { id: v.index, ...ext } } : inline ? { external_resource: { id: null, type: inline.type, path: inline.path } } : {}) }
+    })
+    const material_properties = r.properties.filter(p => !p.name.startsWith(prefix)).map(p => {
+      const ref = p.value.value as any
+      const external = ref?.kind === "external_resource_index" ? model.externalResources[ref.index] : ref?.kind === "external_resource" ? ref : undefined
+      const internal = ref?.kind === "internal_resource" ? internalTarget(ref.index) : undefined
+      return { name: p.name, ...p.value, ...(external ? { external_resource: { type: external.type, path: external.path, ...(external.uid ? { uid: external.uid } : {}) } } : {}),
+        ...(internal ? { internal_resource: { type: internal.type, path: internal.path } } : {}) }
     })
     const assigned = new Set(properties.filter(p => p.type !== "nil" && !(p.type === "object" && (p.value as any)?.kind === "empty")).map(p => p.name))
     const uniforms = resolvedCode === undefined ? [] : uniformIndex(resolvedCode).map(u => ({ ...u, assigned: assigned.has(u.name), source: assigned.has(u.name) ? "material" : "shader_default" }))
-    return { internal_resource_index: r.index, path: r.path, properties, uniforms,
+    return { internal_resource_index: r.index, path: r.path, properties, material_properties, uniforms,
       uniform_index_available: resolvedCode !== undefined, unassigned_uniforms: uniforms.filter(u => !u.assigned).map(u => u.name) }
   })
   const external_resources = model.externalResources.map((e, id) => ({ id, ...e, bindings: materials.flatMap(m => m.properties.filter(p => p.external_resource?.id === id).map(p => ({ internal_resource_index: m.internal_resource_index, uniform: p.name }))) }))
   return { materials, external_resources }
 }
 
-export function prepareMaterialWrite(original: Uint8Array, beforeCode: string, code: string, ops: ParamPatchOp[], options: ShaderFileWriteOptions): PreparedShaderWrite & { paramChanges: unknown[] } {
+export function prepareMaterialWrite(original: Uint8Array, beforeCode: string, code: string, ops: MaterialOp[], options: ShaderFileWriteOptions): PreparedShaderWrite & { paramChanges: unknown[] } {
   const magic = String.fromCharCode(...original.subarray(0, 4))
   if (magic !== "RSRC" && magic !== "RSCC") return prepareTextMaterialWrite(original, beforeCode, code, ops)
   const before = parseResource(original, options.zstdDecoder)
   if (before.resource.type !== "ShaderMaterial") throw new GodotReaderError("NOT_SHADER_MATERIAL", "setParam requires a binary ShaderMaterial")
   const working = parseResource(original, options.zstdDecoder)
   if (code !== beforeCode) setShaderCode(working.resource, code)
-  const changes: unknown[] = []
-  for (const [opIndex, op] of ops.entries()) {
-    const matches = working.resource.parsedInternalResources.filter(r => r.type === "ShaderMaterial" && (op.setParam.internal_resource_index === undefined || r.index === op.setParam.internal_resource_index))
-      .flatMap(r => r.properties.filter(p => p.name === `${working.resource.versionMajor === 4 ? "shader_parameter" : "shader_param"}/${op.setParam.name}`).map(p => ({ r, p })))
-    if (matches.length !== op.expect) throw new GodotReaderError("PATCH_EXPECT_MISMATCH", "Parameter count assertion failed", { details: { op_index: opIndex, expected: op.expect, actual: matches.length } })
-    for (const { r, p } of matches) {
-      if (op.setParam.type !== undefined && op.setParam.type !== p.value.type) throw new GodotReaderError("INVALID_PATCH", "setParam.type must match the existing Variant type")
-      if ("expected_value" in op.setParam && !isDeepStrictEqual(op.setParam.expected_value, p.value.value)) throw new GodotReaderError("PATCH_EXPECT_MISMATCH", "Parameter old-value assertion failed")
-      const old = structuredClone(p.value)
-      const value = checkedValue(p.value.type, op.setParam.value, working.resource.versionMajor === 4 && !!(working.resource.reservedFields[0]! & 4))
-      p.value = { ...p.value, value }
-      changes.push({ internal_resource_index: r.index, name: op.setParam.name, before: old, after: structuredClone(p.value) })
-    }
-  }
+  const changes = applyMaterialOps(working.resource, ops)
   const bytes = serializeResource(working, options.zstdEncoder)
   const expected = semanticResource(working)
   const verify = (bytes: Uint8Array) => {

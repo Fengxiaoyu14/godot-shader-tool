@@ -162,3 +162,75 @@ test("post validator failure cleans temp and preserves material", async t => {
   assert.deepEqual(await readFile(file), before)
   assert.deepEqual(await readdir(dir), ["test.material"])
 })
+
+test("create/remove overrides, rebind a single shared texture and migrate a table entry", async t => {
+  const { file } = await setup(t)
+  const slot = (name: string, path: string) => ({ setResourceRef: { slot: "uniform" as const, name, target: { type: "Texture", path } }, expect: 1 })
+  await patchGodotShaderFile(file, [
+    slot("Far", "res://soil.png"), slot("Tex", "res://night.png"),
+    { createParam: { name: "Missing", type: "real", value: 0.75 }, expect: 1 },
+    { setProperty: { name: "render_priority", value: 5 }, expect: 1 },
+  ])
+  const read = (await readGodotShaderFile(file)).params!.materials[0]!
+  assert.equal(read.properties.find(p => p.name === "Tex")?.external_resource?.path, "res://night.png")
+  assert.equal(read.properties.find(p => p.name === "Far")?.external_resource?.path, "res://soil.png")
+  assert.equal(read.material_properties.find(p => p.name === "render_priority")?.value, 5)
+  await patchGodotShaderFile(file, [{ removeParam: { name: "Missing" }, expect: 1 },
+    { replaceDependency: { from: "res://soil.png", to: "res://day.png" }, expect: 1 }])
+  const after = (await readGodotShaderFile(file)).params!.materials[0]!
+  assert.ok(after.unassigned_uniforms.includes("Missing"))
+  assert.equal(after.properties.find(p => p.name === "Far")?.external_resource?.path, "res://day.png")
+})
+
+test("detached material view and transactional Shader rebinding compile the new target", async t => {
+  const { readStoredMaterial } = await import("../../.opencode/tools/godot_shader_reader/file-reader.ts")
+  const { file, dir } = await setup(t, fixture(true))
+  const stored = await readStoredMaterial(file)
+  assert.equal(stored.params.materials[0]!.material_properties.find(p => p.name === "shader")?.external_resource?.path, "shared.gdshader")
+  await writeFile(path.join(dir, "shared.gdshader"), source)
+  const bind = (name: string | null) => ({ setResourceRef: { slot: "property" as const, name: "shader", target: name && { type: "Shader", path: name } || null }, expect: 1 })
+  const original = await readFile(file)
+  await writeFile(path.join(dir, "other.gdshader"), "broken shader")
+  await assert.rejects(patchGodotShaderFile(file, [bind("other.gdshader")]))
+  assert.deepEqual(await readFile(file), original)
+  await patchGodotShaderFile(file, [bind(null)])
+  await writeFile(path.join(dir, "other.gdshader"), source + "\n")
+  await patchGodotShaderFile(file, [bind("other.gdshader")])
+  assert.equal((await readGodotShaderFile(file)).shader.code, source + "\n")
+})
+
+test("text edits retain shared IDs, comments and correct dependency UID on migration", async t => {
+  const { file } = await setup(t)
+  const text = '[gd_resource type="ShaderMaterial" load_steps=3 format=2]\n[ext_resource path="res://soil.png" type="Texture" id=7]\n[sub_resource type="Shader" id=9]\ncode = ' + JSON.stringify(source) + '\n[resource]\nshader = SubResource(9)\nshader_param/Tex = ExtResource(7) ; keep\nshader_param/Far = ExtResource(7)\n'
+  await writeFile(file, text)
+  await patchGodotShaderFile(file, [{ createParam: { name: "Missing", type: "real", value: 0.25 }, expect: 1 },
+    { setResourceRef: { slot: "uniform", name: "Tex", target: { type: "Texture", path: "res://night.png" } }, expect: 1 }])
+  const after = await readFile(file, "utf8")
+  assert.match(after, /load_steps=4/)
+  assert.match(after, /Far = ExtResource\(7\)/)
+  assert.match(after, /Tex = ExtResource\(1\) ; keep/)
+  await patchGodotShaderFile(file, [{ removeParam: { name: "Missing" }, expect: 1 }])
+  assert.ok(!(await readFile(file, "utf8")).includes("shader_param/Missing"))
+})
+
+test("Godot 4 stored view, UID migration and null overrides survive text read-back", async t => {
+  const { readStoredMaterial } = await import("../../.opencode/tools/godot_shader_reader/file-reader.ts")
+  const { file, dir } = await setup(t)
+  const original = '[gd_resource type="ShaderMaterial" format=3]\n[ext_resource type="Texture2D" uid="uid://abcd" path="res://old.tres" id="Tex_id"]\n[sub_resource type="Shader" id="Shader_id"]\ncode = "shader_type spatial; uniform float val; uniform sampler2D tex;"\n[resource]\nshader = SubResource("Shader_id")\nshader_parameter/tex = ExtResource("Tex_id")\nshader_parameter/val = null\n'
+  await writeFile(file, original)
+  const copy = path.join(dir, "before.tres")
+  await writeFile(copy, original)
+  await patchGodotShaderFile(file, [
+    { createParam: { name: "val", type: "real", value: 1.5 }, expect: 1 },
+    { replaceDependency: { from: "res://old.tres", to: "res://new.tres" }, expect: 1 },
+    { setProperty: { name: "resource_name", value: "Parking" }, expect: 1 },
+  ], {shaderValidator: async () => ({valid: true, godot_version: "4.5", renderer: "dummy", shader_type: "spatial"})})
+  const output = await readFile(file, "utf8")
+  assert.ok(!output.includes("uid://abcd"))
+  assert.ok(output.includes('ExtResource("Tex_id")'))
+  const diff = await diffGodotMaterials(copy, file, {}, {}, true)
+  assert.equal(diff.shader.compared, false)
+  assert.equal(diff.property_diff[0]?.parameter, "root/resource_name")
+  assert.equal(diff.dependency_diff.added[0]?.path, "res://new.tres")
+  assert.equal((await readStoredMaterial(file)).params.materials[0]?.properties.find(p => p.name === "val")?.value, 1.5)
+})
