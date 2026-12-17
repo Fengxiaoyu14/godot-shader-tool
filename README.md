@@ -1,39 +1,26 @@
-# Godot 3.x and 4.x Shader Validate/Read/Write Tools for OpenCode
+# Godot ShaderMaterial Tools for OpenCode
 
-Current release: **v1.3.0** — guarded patches, batch plans and source inspection.
+Inspect, compare, and patch Godot **3.x and 4.x binary `.material` files**
+that store a `ShaderMaterial`. You can read saved uniform values, material
+properties, and texture bindings, then patch those values or the Shader source
+the material uses.
 
-Godot **4.x read, write and validate** are now supported on main. See
-[Godot 4 support and setup](docs/GODOT-4-SUPPORT.md) for the supported formats,
-examples and verification. Godot 4 validation requires an installed official
-Godot **4.3+** engine (`GODOT4_BIN`); **4.5.1** is the tested reference. It uses
-the official headless dummy compiler, without a GPU. Resource files select the
-compiler major automatically; for raw `.gdshader` or direct source, select
-`godot_version: "4.x"`. Godot 3 keeps its bundled 3.6 GLES3 compiler.
+| Tool | What it does |
+| --- | --- |
+| `godot-shader-read` | Inspect stored uniform overrides, material properties, and references. The default view also reads embedded or external Shader source. |
+| `godot-shader-diff` | Compare two materials by stored parameters, properties, dependencies, and Shader source. |
+| `godot-shader-write-patch` | Edit uniform overrides, supported properties and references, or apply guarded source changes. |
+| `godot-shader-write-plan` | Apply a JSON patch plan with one transaction per file. |
+| `godot-shader-validate` | Validate the Shader used by a material, a standalone Shader, or a source string. |
+| `godot-shader-write` | Replace the complete source of an existing Shader. |
+| `godot-shader-search` | Search decoded Shader source across resources and standalone source files. |
 
-The reference below describes the original **Godot 3.x** workflow. Godot 4
-format and compiler differences are documented in the linked support guide.
+Binary materials can use uncompressed RSRC or ZSTD-compressed RSCC. The tools
+also support text ShaderMaterial resources (`.tres`), standalone binary and text
+Shader resources, and raw `.shader` / `.gdshader` files for source operations.
+See [supported formats and limits](#current-limits).
 
-
-This repository provides OpenCode custom tools for Godot **3.5/3.6** binary
-`ShaderMaterial` resources and standalone Shader reads:
-
-- `godot-shader-validate` validates source directly or extracts it from a
-  material or standalone Shader file through the shared reader, including external references.
-- `godot-shader-read` reads complete embedded or external `Shader.code`.
-  It also accepts standalone binary/text Shader resources and `.shader`/`.gdshader` source.
-- `godot-shader-write` replaces embedded or external `Shader.code` only after mandatory
-  validation before serialization and again from the actual temp-file read-back.
-- `godot-shader-write-patch` applies count-asserted literal edits internally and returns a diff.
-- `godot-shader-write-plan` executes a JSON plan with independent per-file transactions.
-- `godot-shader-search` searches decoded source recursively and returns lines and SHA-256 hashes.
-
-Validation uses the official Godot `ShaderLanguage` and `ShaderTypes` sources at
-`3.6-stable` commit
-[`de2f0f147c5b7eff2d0f6dbc35042a4173fd59be`](https://github.com/godotengine/godot/tree/de2f0f147c5b7eff2d0f6dbc35042a4173fd59be).
-The validator is fixed to GLES3 (`low_end=false`). It does not start Godot,
-load a project, open a window, create an OpenGL context, or access a GPU. Shader-language validation has no custom parser, regex validator, `glslang`,
-or selectable backend. A separate resource-text reader decodes `.tres` strings;
-it does not validate shader-language syntax.
+Current release **v1.3.0**. This README describes the current source checkout.
 
 ## Install
 
@@ -60,6 +47,7 @@ Restart OpenCode after copying. The important installed paths are:
 
 ```text
 tools/
+├── godot-shader-diff.ts
 ├── godot-shader-read.ts
 ├── godot-shader-validate.ts
 ├── godot-shader-write.ts
@@ -89,6 +77,7 @@ confirmation prompt:
 ```json
 {
   "permission": {
+    "godot-shader-diff": "allow",
     "godot-shader-read": "allow",
     "godot-shader-validate": "allow",
     "godot-shader-write": "ask",
@@ -103,21 +92,164 @@ For project-only installation, copy `.opencode` and `opencode.json` into that
 project's root. OpenCode supplies `@opencode-ai/plugin` and Bun. RSCC/ZSTD input
 uses `Bun.zstdDecompressSync`; RSCC output uses `Bun.zstdCompressSync`.
 
-## Use
+## Work with a binary material
 
-Validate a complete source string:
+Use `view: "material"` to inspect a `.material` file with no need to resolve its
+dependencies. It returns saved uniform overrides, ordinary
+`material_properties`, and resource references. The default Shader view also
+resolves source and indexes uniform declarations.
 
 ```text
-godot-shader-validate({
-  shader_code: "shader_type spatial;\nvoid fragment() { ALBEDO = vec3(1.0); }"
+godot-shader-read({path: "materials/parking.material", view: "material"})
+
+godot-shader-diff({
+  before: "materials/parking-day.material",
+  after: "materials/parking-night.material",
+  material_only: true
 })
 ```
 
-Or validate the Shader embedded in a binary material:
+Omit `material_only` to include Shader source in the comparison. To edit a stored
+value, use a guarded patch. For example, this previews an update to one saved
+`Col` override and runs the write checks without replacing the file.
+
+```text
+godot-shader-write-patch({
+  path: "materials/parking.material",
+  dry_run: true,
+  ops: [
+    {setParam: {name: "Col", value: [0.3, 0.4, 0.5, 1]}, expect: 1}
+  ]
+})
+```
+
+Set `expected_resource_hash` to the `resource_hash` returned by the read to guard
+against changes to the material since inspection. Apply the reviewed patch
+with `dry_run` omitted or set to `false`. Relative tool paths resolve from
+`context.worktree`.
+
+### Stored uniform values and comparison
+
+`godot-shader-read` defaults to `params: true` (use `false` for source-only
+reads). `params.materials` contains each internal ShaderMaterial, its
+`internal_resource_index`, and `properties` entries with uniform `name`, original
+property name, Variant `type`, `type_id`, and `value`. Color/vector values are
+numeric arrays; real/double retain their original binary Variant type. Each
+external texture parameter includes `external_resource: {id, type, path}`.
+`params.external_resources` maps **zero-based table indices** to paths and
+`bindings: [{internal_resource_index, uniform}]`; inline references have `id: null`.
+For text materials these indices follow file order; they do not replace the
+original numeric/string IDs in the file. Godot 4 parameters use
+`shader_parameter/` instead of Godot 3 `shader_param/`.
+
+Each material has a lexical `uniforms` index with `assigned`, `source`, and
+`default_expression`, plus `unassigned_uniforms`. Nil/empty object parameters
+count as unassigned. Defaults are reported as expressions, never evaluated.
+Embedded Shader declarations are indexed per material; for external Shaders the
+resolved root Shader is indexed. Other unresolved external Shaders report
+`uniform_index_available: false`. Parameters also appear in metadata-only and
+line-range reads. `resource_hash` is SHA-256 of the original material bytes.
+
+`godot-shader-write-patch` accepts existing-parameter updates:
+
+```json
+{
+  "path": "materials/road.material",
+  "expected_resource_hash": "<resource_hash from read>",
+  "expected_hash": "<shader.hash from read>",
+  "ops": [
+    {"setParam": {"name": "TexSize", "value": 1, "type": "real"}, "expect": 1},
+    {"setParam": {"name": "Col", "value": [0.35, 0.38, 0.42, 1]}, "expect": 1},
+    {"setParam": {"name": "ColFar", "value": [0.35, 0.38, 0.42, 1]}, "expect": 1}
+  ]
+}
+```
+
+`expect` asserts the number of matching properties across ShaderMaterials.
+Supply `setParam.internal_resource_index` to select one material, and optional
+`expected_value` to assert its exact stored old value (including float32
+rounding). `type` asserts the existing Variant type; omitted type is preserved.
+`setParam` updates existing scalar, Color, vector, and other supported Variant
+values. It checks the stored type and shape and rounds float32 values to their
+stored precision. Use `createParam` for a new override and `setResourceRef` to
+edit a binding. Results include `param_changes`, before/after material hashes,
+the code diff, and validation results.
+
+Code and parameter edits on one embedded material share an atomic transaction,
+mandatory official Shader pre/post validation, temporary-file read-back, semantic
+verification and concurrent-change checks. Parameter-only edits of a material
+with an external Shader write **the material** and preserve the shared Shader.
+A single patch combining material parameters and a changed external Shader is
+rejected because it would require a two-file transaction. `dry_run` performs all
+checks without replacing the original. `expected_hash` still guards only source;
+use `expected_resource_hash` to guard parameter state. Write plans accept this
+new hash and detect collisions using the actual material or Shader target.
+
+`godot-shader-diff` takes `before` and `after` file paths. It returns a unified
+Shader code diff, `parameter_diff` rows (added/removed/changed, types and values),
+and a Markdown `difference_table`. Texture bindings compare resolved paths and
+types, so a reordered external table alone produces no parameter difference.
+Root materials match by role, internal materials by their local resource paths.
+Optional `before_project_root`, `after_project_root`, `before_shader_path`, and
+`after_shader_path` resolve external Shaders independently. All diff operations
+are read-only. This comparison covers stored overrides, rather than evaluating
+Shader default expressions or loading texture pixels.
+
+### Material properties and resource references
+
+An omitted property differs from an explicit null. Internal resource indices
+select an owner or a subresource in this file.
+
+The following is one `godot-shader-write-patch` request. Here `ColFar` has no
+saved override, `Col` already exists, and only `TexNear` changes texture.
+
+```json
+{
+  "path": "materials/parking.material",
+  "dry_run": true,
+  "ops": [
+    {"setParam": {"name": "Col", "value": [0.3, 0.4, 0.5, 1]}, "expect": 1},
+    {"createParam": {"name": "ColFar", "type": "color", "value": [0.1, 0.2, 0.3, 1]}, "expect": 1},
+    {"setResourceRef": {"slot": "uniform", "name": "TexNear", "target": {"type": "Texture", "path": "res://textures/night.png"}}, "expect": 1},
+    {"setProperty": {"name": "render_priority", "value": 2}, "expect": 1}
+  ]
+}
+```
+
+- `removeParam: {name: "ColFar"}` deletes a stored override. The Shader default can then take effect.
+- `setProperty` accepts `resource_name`, `resource_local_to_scene`, and `render_priority`.
+- `setResourceRef` accepts `slot: "property"` for `shader` or `next_pass`.
+  A target can be an external path and its resource type, an existing subresource
+  selected by `internal_resource_index`, or null. Supply the resource type used
+  in the project (e.g. Texture2D for a Godot 4 texture). The tool does not import
+  texture assets. Rebinding the root Shader resolves and compiles its new source.
+- `replaceDependency: {from: "res://old.png", to: "res://new.png"}` migrates every matching external table entry and legacy inline reference in the file.
+  Its `expect` counts table entries plus inline references. The result includes affected bindings.
+  A changed path drops the old UID. A single-slot edit reuses or appends a table entry.
+- Each property operation accepts an optional owner `internal_resource_index`.
+  Without it, `expect` must match the number of selected material properties or
+  eligible materials. Copy `resource_hash` from read into `expected_resource_hash` to guard edits.
+- `godot-shader-diff` reports `property_diff` and `dependency_diff` in addition to
+  parameter and source changes. Set `material_only: true` for stored values and
+  references with missing external assets. As before, unused dependencies alone
+  do not affect semantic `equal`.
+
+## Validate and edit Shader source
+
+Validate the embedded or external Shader used by a material.
 
 ```text
 godot-shader-validate({
   path: "/absolute/path/to/example.material"
+})
+```
+
+You can also validate standalone Shader inputs through `path` or pass source
+directly through `shader_code`.
+
+```text
+godot-shader-validate({
+  shader_code: "shader_type spatial;\nvoid fragment() { ALBEDO = vec3(1.0); }"
 })
 ```
 
@@ -208,9 +340,9 @@ and `shader.path`. External reads also return the original `resource_path`, an
 and `overridden`. Existing embedded `subindex` and `internal_resource_index`
 fields remain unchanged; external reads do not invent these fields.
 
-Standalone `.tres` inputs must be `[gd_resource type="Shader" format=2]` with a
-non-empty String `code` in `[resource]`. Text format 2 identifies the Godot 3
-format, not its exact minor version. The reader handles multiline strings,
+Standalone Shader `.tres` inputs require a `Shader` root and a non-empty
+String `code` in `[resource]`. Text format 2 selects Godot 3, while formats 3
+and 4 select Godot 4. The reader handles multiline strings,
 escaped quotes/backslashes, Unicode, BOM, comments, and nested metadata; it
 preserves decoded source including LF/CRLF. Binary Shader files are recognized
 by RSCC/RSRC magic regardless of extension. `.shader`/`.gdshader` files are read
@@ -277,9 +409,9 @@ A successful write returns compact metadata:
 }
 ```
 
-## Patches and batch plans
+## Source patches and batch plans
 
-Patch existing decoded source without routing the full Shader through an LLM:
+Use the same patch tool to edit decoded Shader source with literal match guards.
 
 ```text
 godot-shader-write-patch({
@@ -316,7 +448,8 @@ the original. Results include `before.shader_hash`, `after.shader_hash`,
 An unchanged source returns an empty diff. Diffs describe source, not binary
 container bytes; they are also returned by full-source writes.
 
-For a batch, save a JSON array such as `plans/fresnel.json`:
+Batch plans accept the same material and source patch operations. This source
+patch plan can be saved as `plans/fresnel.json`.
 
 ```json
 [
@@ -424,15 +557,18 @@ line-ending normalization is introduced.
 `validate`, `write`, `write-patch` and `write-plan` accept `godot_version` and
 `renderer`. Resource headers or the nearest project's config_version select
 Godot 3 or 4 automatically. Detached raw source and direct strings default to
-3.6; set `godot_version: "4.x"` for Godot 4. The bundled 3.6 compiler uses
-`gles3`; installed Godot 4.3+ uses `dummy`. Batch entries may override the plan's
-`godot_version` and `renderer`. Unsupported profiles fail closed. See the
-[feature audit](docs/GODOT-4-FEATURE-PARITY.md) for editing and comparison parity.
-Shader validation does not establish visual equivalence or GPU performance.
+3.6. Set `godot_version: "4.x"` for Godot 4. The bundled 3.6 validator uses
+the official 3.6-stable `ShaderLanguage` and `ShaderTypes` with `gles3`. Godot 4
+uses the headless `dummy` renderer and requires an official 4.3+ executable
+(`GODOT4_BIN` or `godot4` on PATH). Godot 4.5.1 is the tested reference.
+Batch entries may override the plan's `godot_version` and `renderer`.
+Both validators check Shader language rules without a GPU. See the
+[Godot 4 setup guide](docs/GODOT-4-SUPPORT.md) and
+[feature audit](docs/GODOT-4-FEATURE-PARITY.md).
 
 ## Write safety
 
-Every write follows this order:
+A source write follows these steps.
 
 ```text
 officially validate requested Shader
@@ -454,12 +590,13 @@ change all stop before replacement. The original remains unchanged. POSIX uses a
 same-directory atomic rename. Windows uses a recoverable two-stage rename and
 restores the original if the destination step fails.
 
-For binary writes, only the located `Shader.code` String Variant may differ. Resource versions,
-container strategy, external resources, internal paths/order/types, property
-names/order, object references, Shader parameters, and all other Variant values
-must remain equal.
+A source-only binary write may change only the located `Shader.code` String
+Variant. Material patches also verify the requested changes to stored values,
+properties, and references against the read-back. They use the same temporary
+file, concurrent-change checks, and safe replacement. When the material has
+a bound Shader, the writer validates its source before and after the edit.
 
-## Standalone validator CLI
+## Standalone Godot 3.6 validator CLI
 
 The native CLI accepts stdin or a shader file and writes one JSON object to
 stdout. Diagnostics never share stdout.
@@ -523,8 +660,8 @@ node scripts/release-package.mjs v1.3.0
 ```
 
 The archives and their `SHA256SUMS` file are written to `dist/`. Each archive
-contains only one platform's validator, the runtime `tools/` tree, the README,
-an OpenCode configuration example, and Godot's license. Packaging fails if any
+contains one platform's validator, the runtime `tools/` tree, the README,
+the Godot 4 guides, an OpenCode configuration example, and Godot's license. Packaging fails if any
 `tests/`, `*.test.ts`, or fixture-builder content enters the staged artifact.
 
 ## Shared IR and supported writes
@@ -609,127 +746,19 @@ errors preserve the original bytes. Private material content is never committed.
 - The unused legacy `import_metadata_offset` header field is preserved exactly,
   including uint64 values above JavaScript's safe integer range. Actual internal
   resource offsets and resource body boundaries remain strictly validated.
-- Material root must already be `ShaderMaterial`; `shader` must reference an
-  internal or external `Shader`. Standalone roots must be `Shader`; existing
-  `code` must be a non-empty String. No resource creation is supported.
+- Material inputs require an existing `ShaderMaterial` root. Source operations
+  require a bound embedded or external `Shader` with a non-empty `code` String,
+  or a standalone Shader input. The tool edits existing files.
 - Deprecated embedded Image and InputEvent Variants are unsupported.
-- Text ShaderMaterial reads, parameter diff/edits and embedded/external Shaders
-  are supported. Recursive external material references are not supported.
-- No scene recursion, texture decoding, new resources or arbitrary
-  resource/property insertion/deletion.
+- Text ShaderMaterial resources support embedded and external Shaders as well
+  as stored parameter inspection, diff, and edits. Reading stored material
+  data does not load textures or recursively open other materials.
+- Editing is limited to Shader source, supported uniform overrides, material
+  properties, and resource references. The tools do not traverse scenes or
+  decode texture data.
 - Bundled validator executables currently cover x64 Linux and x64 Windows.
 
 See [`docs/GODOT-3.6-FORMAT.md`](docs/GODOT-3.6-FORMAT.md) for binary layout and
 official Loader/Saver mapping, and
 [`docs/WRITER-VALIDATION.md`](docs/WRITER-VALIDATION.md) for the recorded test,
 native runtime, and PE inspection results.
-
-### Material parameters and comparison
-
-`godot-shader-read` now defaults to `params: true` (use `false` for source-only
-reads). `params.materials` contains each internal ShaderMaterial, its
-`internal_resource_index`, and `properties` entries with uniform `name`, original
-property name, Variant `type`, `type_id`, and `value`. Color/vector values are
-numeric arrays; real/double retain their original binary Variant type. Each
-external texture parameter includes `external_resource: {id, type, path}`.
-`params.external_resources` maps **zero-based table indices** to paths and
-`bindings: [{internal_resource_index, uniform}]`; inline references have `id: null`.
-For text materials these indices follow file order; they do not replace the
-original numeric/string IDs in the file. Godot 4 parameters use
-`shader_parameter/` instead of Godot 3 `shader_param/`.
-
-Each material has a lexical `uniforms` index with `assigned`, `source`, and
-`default_expression`, plus `unassigned_uniforms`. Nil/empty object parameters
-count as unassigned. Defaults are reported as expressions, never evaluated.
-Embedded Shader declarations are indexed per material; for external Shaders the
-resolved root Shader is indexed. Other unresolved external Shaders report
-`uniform_index_available: false`. Parameters also appear in metadata-only and
-line-range reads. `resource_hash` is SHA-256 of the original material bytes.
-
-`godot-shader-write-patch` accepts existing-parameter updates:
-
-```json
-{
-  "path": "materials/road.material",
-  "expected_resource_hash": "<resource_hash from read>",
-  "expected_hash": "<shader.hash from read>",
-  "ops": [
-    {"setParam": {"name": "TexSize", "value": 1, "type": "real"}, "expect": 1},
-    {"setParam": {"name": "Col", "value": [0.35, 0.38, 0.42, 1]}, "expect": 1},
-    {"setParam": {"name": "ColFar", "value": [0.35, 0.38, 0.42, 1]}, "expect": 1}
-  ]
-}
-```
-
-`expect` asserts the number of matching properties across ShaderMaterials.
-Supply `setParam.internal_resource_index` to select one material, and optional
-`expected_value` to assert its exact stored old value (including float32
-rounding). `type` asserts the existing Variant type; omitted type is preserved.
-Supported updates: real, double, int, bool, string, Color and fixed-size numeric
-vector/matrix/geometry tuples. Float32 values are rounded to their stored values;
-non-finite/overflowing values, wrong shapes, type changes, missing parameters,
-new parameters, and texture/reference mutations are rejected. External resources
-and other properties remain unchanged. Results include `param_changes` and
-before/after material hashes alongside the existing code diff and validation.
-
-Code and parameter edits on one embedded material share an atomic transaction,
-mandatory official Shader pre/post validation, temporary-file read-back, semantic
-verification and concurrent-change checks. Parameter-only edits of a material
-with an external Shader write **the material** and preserve the shared Shader.
-A single patch combining material parameters and a changed external Shader is
-rejected because it would require a two-file transaction. `dry_run` performs all
-checks without replacing the original. `expected_hash` still guards only source;
-use `expected_resource_hash` to guard parameter state. Write plans accept this
-new hash and detect collisions using the actual material or Shader target.
-
-`godot-shader-diff` takes `before` and `after` file paths. It returns a unified
-Shader code diff, `parameter_diff` rows (added/removed/changed, types and values),
-and a Markdown `difference_table`. Texture bindings compare resolved paths and
-types, so a reordered external table alone produces no parameter difference.
-Root materials match by role, internal materials by their local resource paths.
-Optional `before_project_root`, `after_project_root`, `before_shader_path`, and
-`after_shader_path` resolve external Shaders independently. All diff operations
-are read-only. This comparison covers stored overrides, rather than evaluating
-Shader default expressions or loading texture pixels.
-
-### Inspect and patch a complete ShaderMaterial
-
-Use `godot-shader-read({ path, view: "material" })` for a detached material.
-It reads stored uniforms, ordinary `material_properties`, and references without
-opening dependencies. Use the default shader view to also resolve external
-source and index its declarations. An omitted property differs from an explicit
-null. Internal resource indices select an owner or a subresource in this file.
-
-The following is one `godot-shader-write-patch` request. Here `ColFar` has no
-saved override, `Col` already exists, and only `TexNear` changes texture.
-
-```json
-{
-  "path": "materials/parking.material",
-  "dry_run": true,
-  "ops": [
-    {"setParam": {"name": "Col", "value": [0.3, 0.4, 0.5, 1]}, "expect": 1},
-    {"createParam": {"name": "ColFar", "type": "color", "value": [0.1, 0.2, 0.3, 1]}, "expect": 1},
-    {"setResourceRef": {"slot": "uniform", "name": "TexNear", "target": {"type": "Texture", "path": "res://textures/night.png"}}, "expect": 1},
-    {"setProperty": {"name": "render_priority", "value": 2}, "expect": 1}
-  ]
-}
-```
-
-- `removeParam: {name: "ColFar"}` deletes a stored override. The Shader default can then take effect.
-- `setProperty` accepts `resource_name`, `resource_local_to_scene`, and `render_priority`.
-- `setResourceRef` accepts `slot: "property"` for `shader` or `next_pass`.
-  A target can be an external path and its resource type, an existing subresource
-  selected by `internal_resource_index`, or null. Supply the resource type used
-  in the project (e.g. Texture2D for a Godot 4 texture). The tool does not import
-  texture assets. Rebinding the root Shader resolves and compiles its new source.
-- `replaceDependency: {from: "res://old.png", to: "res://new.png"}` migrates every matching external table entry and legacy inline reference in the file.
-  Its `expect` counts table entries plus inline references. The result includes affected bindings.
-  A changed path drops the old UID. A single-slot edit reuses or appends a table entry.
-- Each property operation accepts an optional owner `internal_resource_index`.
-  Without it, `expect` must match the number of selected material properties or
-  eligible materials. Copy `resource_hash` from read into `expected_resource_hash` to guard edits.
-- `godot-shader-diff` reports `property_diff` and `dependency_diff` in addition to
-  parameter and source changes. Set `material_only: true` for stored values and
-  references with missing external assets. As before, unused dependencies alone
-  do not affect semantic `equal`.
